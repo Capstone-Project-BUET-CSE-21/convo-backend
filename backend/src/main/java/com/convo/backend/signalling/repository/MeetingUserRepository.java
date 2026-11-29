@@ -7,6 +7,7 @@ import org.springframework.data.jpa.repository.JpaRepository;
 
 import java.util.List;
 import java.util.Optional;
+import java.util.UUID;
 
 public interface MeetingUserRepository extends JpaRepository<MeetingUser, Long> {
 
@@ -15,6 +16,9 @@ public interface MeetingUserRepository extends JpaRepository<MeetingUser, Long> 
     Optional<MeetingUser> findByMeetingAndUserAndLeftAtIsNull(Meeting meeting, User user);
 
     long countByMeetingAndLeftAtIsNull(Meeting meeting);
+
+    // Whether the user has ever entered this meeting (POST /meeting-entry).
+    boolean existsByMeeting_MeetingCodeAndUser_Id(String meetingCode, UUID userId);
 
     // Every membership row for a meeting, ever — including participants who
     // have since left. Backs the internal participants endpoint

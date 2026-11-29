@@ -104,6 +104,28 @@ public class SignalingHandler extends TextWebSocketHandler {
         return null;
     }
 
+    // A socket may start or join a room only if its user entered that meeting
+    // through POST /meeting-entry, where the REST layer decides who may start
+    // a meeting and that a joined meeting exists. Anyone else gets
+    // room-not-found, which doesn't reveal whether the meeting exists. A
+    // socket is in one room at a time: moving to another room leaves the
+    // first, which would otherwise keep a ghost peer after the socket closed.
+    private boolean admitToRoom(WebSocketSession session, String roomId, UUID userId) {
+        if (!meetingLifecycleService.hasEntered(roomId, userId)) {
+            sendToSession(session, Map.of("type", "room-not-found"));
+            log.info("Refused room {} to user {}: no meeting entry", roomId, userId);
+            return false;
+        }
+
+        String previousRoom = sessionToRoom.get(session);
+        if (previousRoom != null && !previousRoom.equals(roomId)) {
+            removePeerFromRoom(session, previousRoom);
+            sessionToRoom.remove(session);
+            meetingLifecycleService.handleMeetingLeave(previousRoom, userId);
+        }
+        return true;
+    }
+
     @Override
     public void afterConnectionEstablished(WebSocketSession session) throws Exception {
         String token = extractTokenFromQuery(session);
@@ -153,6 +175,9 @@ public class SignalingHandler extends TextWebSocketHandler {
 
         switch (type) {
             case "start" -> {
+                if (!admitToRoom(session, roomId, currentUserId)) {
+                    break;
+                }
                 synchronized (rooms) {
                     if (rooms.containsKey(roomId)) {
                         Map<String, Object> errorMsg = Map.of(
@@ -180,7 +205,13 @@ public class SignalingHandler extends TextWebSocketHandler {
             }
 
             case "join" -> {
+                if (!admitToRoom(session, roomId, currentUserId)) {
+                    break;
+                }
                 synchronized (rooms) {
+                    // The meeting exists and this user entered it, so a room
+                    // that isn't open (everyone left, or the server restarted)
+                    // is re-opened rather than refused.
                     Set<WebSocketSession> roomSessions =
                             rooms.computeIfAbsent(roomId, id -> new CopyOnWriteArraySet<>());
 

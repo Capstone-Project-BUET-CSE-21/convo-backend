@@ -83,6 +83,18 @@ class ErrorStatusOverHttpTest {
     }
 
     @Test
+    void meetingEntry_StartSomeoneElsesMeeting_Is409_ButTheHostCanRestartIt() throws Exception {
+        String hostToken = newUserToken();
+        String start = "{\"command\":\"start\",\"roomId\":\"room-" + UUID.randomUUID() + "\"}";
+        assertEquals(200, send("POST", "/api/backend/meeting-entry", start, "Authorization", "Bearer " + hostToken).statusCode());
+
+        assertEquals(409, send("POST", "/api/backend/meeting-entry", start,
+                "Authorization", "Bearer " + newUserToken()).statusCode());
+        assertEquals(200, send("POST", "/api/backend/meeting-entry", start,
+                "Authorization", "Bearer " + hostToken).statusCode());
+    }
+
+    @Test
     void internalApi_WrongServiceKey_Is403() throws Exception {
         assertEquals(403, send("GET", "/api/backend/internal/meetings/any/participants", null,
                 "X-Internal-Service-Key", "wrong-key").statusCode());

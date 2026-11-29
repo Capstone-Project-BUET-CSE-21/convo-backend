@@ -3,6 +3,7 @@ package com.convo.backend;
 import com.convo.backend.auth.dto.AuthResponse;
 import com.convo.backend.auth.dto.SignupRequest;
 import com.convo.backend.auth.service.AuthService;
+import com.convo.backend.signalling.service.MeetingLifecycleService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -40,6 +41,9 @@ class SignalingWebSocketTest {
     @Autowired
     private AuthService authService;
 
+    @Autowired
+    private MeetingLifecycleService meetingLifecycleService;
+
     private final ObjectMapper mapper = new ObjectMapper();
     private final List<WebSocketSession> opened = new ArrayList<>();
 
@@ -72,6 +76,11 @@ class SignalingWebSocketTest {
     private AuthResponse newUser() {
         String email = "ws-" + UUID.randomUUID() + "@example.com";
         return authService.signup(new SignupRequest("Ws", "User", email, "secret123", "secret123"));
+    }
+
+    /** What the client does before opening the socket: POST /meeting-entry with "start" or "join". */
+    private void enter(AuthResponse user, String command, String room) {
+        meetingLifecycleService.makeMeetingEntry(command, room, user.user().id());
     }
 
     private Client connect(String query) throws Exception {
@@ -132,8 +141,11 @@ class SignalingWebSocketTest {
 
     @Test
     void start_RepliesRoomCreatedWithOwnPeerId() throws Exception {
-        Client a = connectAs(newUser());
-        send(a, "{\"type\":\"start\",\"roomId\":\"" + room() + "\"}");
+        String room = room();
+        AuthResponse alice = newUser();
+        enter(alice, "start", room);
+        Client a = connectAs(alice);
+        send(a, "{\"type\":\"start\",\"roomId\":\"" + room + "\"}");
 
         JsonNode created = next(a, "room-created");
         assertFalse(created.path("selfId").asString().isEmpty());
@@ -142,8 +154,12 @@ class SignalingWebSocketTest {
     @Test
     void start_SameRoomTwice_SecondGetsRoomAlreadyExists() throws Exception {
         String room = room();
-        Client a = connectAs(newUser());
-        Client b = connectAs(newUser());
+        AuthResponse alice = newUser();
+        AuthResponse bob = newUser();
+        enter(alice, "start", room);
+        enter(bob, "join", room);
+        Client a = connectAs(alice);
+        Client b = connectAs(bob);
 
         send(a, "{\"type\":\"start\",\"roomId\":\"" + room + "\"}");
         next(a, "room-created");
@@ -152,11 +168,79 @@ class SignalingWebSocketTest {
         next(b, "room-already-exists");
     }
 
+    // ---- who may enter a room -------------------------------------------------
+
+    @Test
+    void join_WithoutMeetingEntry_GetsRoomNotFound_AndIsNotAnnounced() throws Exception {
+        String room = room();
+        AuthResponse alice = newUser();
+        enter(alice, "start", room);
+        Client a = connectAs(alice);
+        send(a, "{\"type\":\"start\",\"roomId\":\"" + room + "\"}");
+        next(a, "room-created");
+
+        // Mallory skips POST /meeting-entry and goes straight to the socket.
+        Client m = connectAs(newUser());
+        send(m, "{\"type\":\"join\",\"roomId\":\"" + room + "\"}");
+
+        next(m, "room-not-found");
+        assertNull(a.messages.poll(1, TimeUnit.SECONDS), "the room must not hear of a peer it never admitted");
+    }
+
+    @Test
+    void start_WithoutMeetingEntry_GetsRoomNotFound() throws Exception {
+        Client m = connectAs(newUser());
+        send(m, "{\"type\":\"start\",\"roomId\":\"" + room() + "\"}");
+
+        next(m, "room-not-found");
+    }
+
+    @Test
+    void joiningAnUnstartedCode_CannotSquatIt() throws Exception {
+        String room = room();
+        Client m = connectAs(newUser());
+        send(m, "{\"type\":\"join\",\"roomId\":\"" + room + "\"}");
+        next(m, "room-not-found");
+
+        // The real host can still start the room under that code.
+        AuthResponse host = newUser();
+        enter(host, "start", room);
+        Client h = connectAs(host);
+        send(h, "{\"type\":\"start\",\"roomId\":\"" + room + "\"}");
+        next(h, "room-created");
+    }
+
+    @Test
+    void joiningASecondRoom_LeavesTheFirst() throws Exception {
+        String first = room();
+        String second = room();
+        AuthResponse alice = newUser();
+        AuthResponse bob = newUser();
+        enter(alice, "start", first);
+        enter(bob, "join", first);
+        enter(bob, "start", second);
+        Client a = connectAs(alice);
+        Client b = connectAs(bob);
+
+        send(a, "{\"type\":\"start\",\"roomId\":\"" + first + "\"}");
+        next(a, "room-created");
+        send(b, "{\"type\":\"join\",\"roomId\":\"" + first + "\"}");
+        String bobPeerId = next(b, "existing-peers").path("selfId").asString();
+        next(a, "peer-joined");
+
+        // Same socket moves to another room: the first room is told it left.
+        send(b, "{\"type\":\"start\",\"roomId\":\"" + second + "\"}");
+        next(b, "room-created");
+        assertEquals(bobPeerId, next(a, "peer-left").path("peerId").asString());
+    }
+
     @Test
     void join_ExchangesRosterBothWays_ThenRelaysDirectedOfferAndPeerLeft() throws Exception {
         String room = room();
         AuthResponse alice = newUser();
         AuthResponse bob = newUser();
+        enter(alice, "start", room);
+        enter(bob, "join", room);
         Client a = connectAs(alice);
         Client b = connectAs(bob);
 
@@ -194,7 +278,9 @@ class SignalingWebSocketTest {
     @Test
     void relay_FromSomeoneNotInTheRoom_IsDropped() throws Exception {
         String room = room();
-        Client a = connectAs(newUser());
+        AuthResponse alice = newUser();
+        enter(alice, "start", room);
+        Client a = connectAs(alice);
         Client outsider = connectAs(newUser());
 
         send(a, "{\"type\":\"start\",\"roomId\":\"" + room + "\"}");
@@ -208,7 +294,9 @@ class SignalingWebSocketTest {
     @Test
     void chat_FromSomeoneNotInTheRoom_IsDropped() throws Exception {
         String room = room();
-        Client a = connectAs(newUser());
+        AuthResponse alice = newUser();
+        enter(alice, "start", room);
+        Client a = connectAs(alice);
         Client outsider = connectAs(newUser());
 
         send(a, "{\"type\":\"start\",\"roomId\":\"" + room + "\"}");
@@ -224,6 +312,8 @@ class SignalingWebSocketTest {
         String room = room();
         AuthResponse alice = newUser();
         AuthResponse bob = newUser();
+        enter(alice, "start", room);
+        enter(bob, "join", room);
         Client a = connectAs(alice);
         Client b = connectAs(bob);
 
@@ -247,9 +337,15 @@ class SignalingWebSocketTest {
     @Test
     void chat_DirectMessage_OnlyReachesAddressedPeer() throws Exception {
         String room = room();
-        Client a = connectAs(newUser());
-        Client b = connectAs(newUser());
-        Client c = connectAs(newUser());
+        AuthResponse alice = newUser();
+        AuthResponse bob = newUser();
+        AuthResponse carol = newUser();
+        enter(alice, "start", room);
+        enter(bob, "join", room);
+        enter(carol, "join", room);
+        Client a = connectAs(alice);
+        Client b = connectAs(bob);
+        Client c = connectAs(carol);
 
         send(a, "{\"type\":\"start\",\"roomId\":\"" + room + "\"}");
         next(a, "room-created");
