@@ -55,6 +55,12 @@ public class WebAndSecurityConfig {
                 // check (InternalServiceAuth) instead of the per-user JWT
                 // filter — there's no logged-in user on these calls.
                 .requestMatchers("/api/backend/internal/**").permitAll()
+                // A rejected request (400/403/404/409/500) is forwarded by the
+                // servlet container to /error, and that forward runs through
+                // this chain again without the original request's
+                // authentication. Unless /error is open, the entry point below
+                // replaces the real status with an empty 401.
+                .requestMatchers("/error").permitAll()
                 .anyRequest().authenticated())
             // Without this Spring Security answers "not logged in" with 403,
             // indistinguishable from "logged in but not allowed".
