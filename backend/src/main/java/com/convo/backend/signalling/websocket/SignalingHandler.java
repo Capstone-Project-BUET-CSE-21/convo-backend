@@ -5,10 +5,12 @@ import com.convo.backend.auth.repository.UserRepository;
 import com.convo.backend.auth.service.JwtService;
 import com.convo.backend.signalling.dto.SignalingMessageRequest;
 import com.convo.backend.signalling.service.MeetingLifecycleService;
+import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.ObjectMapper;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.TextMessage;
@@ -19,13 +21,15 @@ import org.springframework.web.socket.handler.TextWebSocketHandler;
 
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.Map;
 import java.util.Set;
 import java.util.Optional;
 import java.util.UUID;
 import java.io.IOException;
-import java.net.URLDecoder;
-import java.nio.charset.StandardCharsets;
 
 @Component
 public class SignalingHandler extends TextWebSocketHandler {
@@ -50,21 +54,37 @@ public class SignalingHandler extends TextWebSocketHandler {
     private final Map<WebSocketSession, String> sessionToDisplayName = new ConcurrentHashMap<>();
     // Map raw session -> decorated session for thread-safe buffered outbound sends
     private final Map<WebSocketSession, ConcurrentWebSocketSessionDecorator> outboundSessions = new ConcurrentHashMap<>();
+    // Map not-yet-authenticated session -> the task that closes it if no
+    // valid auth message arrives in time
+    private final Map<WebSocketSession, ScheduledFuture<?>> authDeadlines = new ConcurrentHashMap<>();
+    private final ScheduledExecutorService authTimer = Executors.newSingleThreadScheduledExecutor(task -> {
+        Thread thread = new Thread(task, "ws-auth-timeout");
+        thread.setDaemon(true);
+        return thread;
+    });
 
     private final JwtService jwtService;
     private final UserRepository userRepository;
     private final MeetingLifecycleService meetingLifecycleService;
     private final ObjectMapper objectMapper;
+    private final long authTimeoutMs;
 
     public SignalingHandler(
             JwtService jwtService,
             UserRepository userRepository,
             MeetingLifecycleService meetingLifecycleService,
-            ObjectMapper objectMapper) {
+            ObjectMapper objectMapper,
+            @Value("${signalling.auth-timeout-ms:10000}") long authTimeoutMs) {
         this.jwtService = jwtService;
         this.userRepository = userRepository;
         this.meetingLifecycleService = meetingLifecycleService;
         this.objectMapper = objectMapper;
+        this.authTimeoutMs = authTimeoutMs;
+    }
+
+    @PreDestroy
+    void stopAuthTimer() {
+        authTimer.shutdownNow();
     }
 
     private ConcurrentWebSocketSessionDecorator getOutboundSession(WebSocketSession session) {
@@ -94,22 +114,6 @@ public class SignalingHandler extends TextWebSocketHandler {
         return false;
     }
 
-    private String extractTokenFromQuery(WebSocketSession session) {
-        if (session.getUri() == null || session.getUri().getQuery() == null) {
-            return null;
-        }
-
-        String query = session.getUri().getQuery();
-        for (String pair : query.split("&")) {
-            String[] keyValue = pair.split("=", 2);
-            if (keyValue.length == 2 && "token".equals(keyValue[0])) {
-                return URLDecoder.decode(keyValue[1], StandardCharsets.UTF_8);
-            }
-        }
-
-        return null;
-    }
-
     // A socket may start or join a room only if its user entered that meeting
     // through POST /meeting-entry, where the REST layer decides who may start
     // a meeting and that a joined meeting exists. Anyone else gets
@@ -132,11 +136,37 @@ public class SignalingHandler extends TextWebSocketHandler {
         return true;
     }
 
+    // The client authenticates with its first message, {"type":"auth",
+    // "token":...}, not with a token in the socket's URL, where proxy and
+    // server access logs would record it. Until then the socket can do
+    // nothing, and it is closed if the token doesn't arrive in time.
     @Override
-    public void afterConnectionEstablished(WebSocketSession session) throws Exception {
+    public void afterConnectionEstablished(WebSocketSession session) {
         session.setTextMessageSizeLimit(MAX_TEXT_MESSAGE_BYTES);
+        authDeadlines.put(session, authTimer.schedule(
+                () -> closeUnauthenticated(session, "Authentication timed out"),
+                authTimeoutMs, TimeUnit.MILLISECONDS));
+    }
 
-        String token = extractTokenFromQuery(session);
+    private void closeUnauthenticated(WebSocketSession session, String reason) {
+        authDeadlines.remove(session);
+        if (!session.isOpen() || sessionToUserId.containsKey(session)) {
+            return;
+        }
+        try {
+            session.close(CloseStatus.POLICY_VIOLATION.withReason(reason));
+        } catch (IOException e) {
+            log.debug("Closing unauthenticated session {} failed", session.getId(), e);
+        }
+    }
+
+    private void authenticate(WebSocketSession session, SignalingMessageRequest data) throws IOException {
+        ScheduledFuture<?> deadline = authDeadlines.remove(session);
+        if (deadline != null) {
+            deadline.cancel(false);
+        }
+
+        String token = data != null && "auth".equals(data.type()) ? data.token() : null;
         if (token == null || token.isBlank()) {
             session.close(CloseStatus.POLICY_VIOLATION.withReason("Missing token"));
             return;
@@ -162,15 +192,24 @@ public class SignalingHandler extends TextWebSocketHandler {
 
     @Override
     public void handleTextMessage(WebSocketSession session, TextMessage message) throws Exception {
-        // Nothing may escape this method. Spring would close the socket and
-        // log the session at ERROR, and the session's URI carries the client's
-        // token (?token=...). So a malformed message is ignored, and anything
-        // unexpected is logged by session id before closing the socket.
+        // Nothing may escape this method: Spring would close the socket and
+        // log it at ERROR. So a malformed message is ignored, and anything
+        // unexpected is logged by session id before closing the socket. No
+        // message is ever logged, since the first one carries the token.
+        boolean authenticated = sessionToUserId.containsKey(session);
         SignalingMessageRequest data;
         try {
             data = objectMapper.readValue(message.getPayload(), SignalingMessageRequest.class);
         } catch (JacksonException e) {
+            if (!authenticated) {
+                closeUnauthenticated(session, "Expected an auth message");
+                return;
+            }
             log.warn("Ignoring malformed signalling message from session {}", session.getId());
+            return;
+        }
+        if (!authenticated) {
+            authenticate(session, data);
             return;
         }
         if (data == null || data.type() == null || data.roomId() == null) {
@@ -442,6 +481,10 @@ public class SignalingHandler extends TextWebSocketHandler {
         } finally {
             // Always, even if recording the leave failed (e.g. the database was
             // unreachable) — otherwise every closed session leaks its entries.
+            ScheduledFuture<?> deadline = authDeadlines.remove(session);
+            if (deadline != null) {
+                deadline.cancel(false);
+            }
             sessionToRoom.remove(session);
             sessionToUserId.remove(session);
             sessionToDisplayName.remove(session);

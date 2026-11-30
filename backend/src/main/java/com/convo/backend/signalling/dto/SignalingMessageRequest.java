@@ -9,5 +9,7 @@ public record SignalingMessageRequest(
         JsonNode payload,
         String fromName,
         String text,
-        Long time) {
+        Long time,
+        // Only in the first message, {"type":"auth","token":...}.
+        String token) {
 }

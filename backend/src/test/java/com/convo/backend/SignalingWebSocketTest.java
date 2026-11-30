@@ -33,13 +33,15 @@ import java.util.concurrent.TimeUnit;
 import static org.junit.jupiter.api.Assertions.*;
 
 // Real server on a random port, real WebSocket clients — exercises the
-// /ws handshake auth and the signalling protocol exactly as browsers use it
-// (see convo-frontend's useMeetingRoomSession.js).
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+// /ws first-message auth and the signalling protocol exactly as browsers use
+// it (see convo-frontend's useMeetingRoomSession.js).
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+        properties = "signalling.auth-timeout-ms=" + SignalingWebSocketTest.AUTH_TIMEOUT_MS)
 @ExtendWith(OutputCaptureExtension.class)
 class SignalingWebSocketTest {
 
     private static final long TIMEOUT_S = 5;
+    static final long AUTH_TIMEOUT_MS = 1000;
     // Client-side receive buffer, big enough for the large-message test (the
     // client container defaults to 8 KiB, like the server's did).
     private static final int CLIENT_BUFFER_BYTES = 128 * 1024;
@@ -103,8 +105,16 @@ class SignalingWebSocketTest {
         return client;
     }
 
+    /** Connects and authenticates the way the browser does: the token in the first message. */
     private Client connectAs(AuthResponse user) throws Exception {
-        return connect("?token=" + user.token());
+        Client client = connect("");
+        send(client, "{\"type\":\"auth\",\"token\":\"" + user.token() + "\"}");
+        return client;
+    }
+
+    private void assertClosedForPolicy(Client client) throws Exception {
+        CloseStatus status = client.closed.get(TIMEOUT_S, TimeUnit.SECONDS);
+        assertEquals(CloseStatus.POLICY_VIOLATION.getCode(), status.getCode());
     }
 
     private void send(Client client, String json) throws Exception {
@@ -132,20 +142,44 @@ class SignalingWebSocketTest {
         return "room-" + UUID.randomUUID().toString().substring(0, 8);
     }
 
-    // ---- handshake auth ------------------------------------------------------
+    // ---- first-message auth --------------------------------------------------
 
     @Test
-    void noToken_ConnectionClosedWithPolicyViolation() throws Exception {
+    void noAuthMessage_ConnectionClosedAfterTimeout() throws Exception {
         Client c = connect("");
-        CloseStatus status = c.closed.get(TIMEOUT_S, TimeUnit.SECONDS);
-        assertEquals(CloseStatus.POLICY_VIOLATION.getCode(), status.getCode());
+        long start = System.nanoTime();
+        assertClosedForPolicy(c);
+        assertTrue(System.nanoTime() - start >= TimeUnit.MILLISECONDS.toNanos(AUTH_TIMEOUT_MS / 2),
+                "closed by the deadline, not straight away");
     }
 
     @Test
     void invalidToken_ConnectionClosedWithPolicyViolation() throws Exception {
-        Client c = connect("?token=not.a.jwt");
-        CloseStatus status = c.closed.get(TIMEOUT_S, TimeUnit.SECONDS);
-        assertEquals(CloseStatus.POLICY_VIOLATION.getCode(), status.getCode());
+        Client c = connect("");
+        send(c, "{\"type\":\"auth\",\"token\":\"not.a.jwt\"}");
+        assertClosedForPolicy(c);
+    }
+
+    @Test
+    void firstMessageNotAuth_ConnectionClosedWithPolicyViolation() throws Exception {
+        String room = room();
+        AuthResponse alice = newUser();
+        enter(alice, "start", room);
+        Client c = connect("");
+        send(c, "{\"type\":\"start\",\"roomId\":\"" + room + "\"}");
+        assertClosedForPolicy(c);
+        assertTrue(c.messages.isEmpty(), "nothing is answered before authentication");
+    }
+
+    @Test
+    void tokenInTheUrl_IsNotAccepted() throws Exception {
+        String room = room();
+        AuthResponse alice = newUser();
+        enter(alice, "start", room);
+        Client c = connect("?token=" + alice.token());
+        send(c, "{\"type\":\"start\",\"roomId\":\"" + room + "\"}");
+        assertClosedForPolicy(c);
+        assertTrue(c.messages.isEmpty(), "a token in the URL must not authenticate the socket");
     }
 
     // ---- start / join / relay / leave ---------------------------------------
@@ -409,7 +443,7 @@ class SignalingWebSocketTest {
         send(a, "{\"type\":\"chat\",\"roomId\":\"" + room + "\",\"to\":\"__everyone__\",\"text\":\"still here\"}");
         assertEquals("still here", next(b, "chat").path("text").asString());
         assertFalse(a.closed.isDone(), "a malformed message must not close the sender's socket");
-        assertFalse(output.getAll().contains(alice.token()), "the token in the socket URL must never reach the logs");
+        assertFalse(output.getAll().contains(alice.token()), "the token in the auth message must never reach the logs");
     }
 
     @Test
