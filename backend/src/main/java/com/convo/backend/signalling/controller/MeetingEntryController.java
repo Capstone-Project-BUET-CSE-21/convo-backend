@@ -3,6 +3,7 @@ package com.convo.backend.signalling.controller;
 import com.convo.backend.auth.dto.AuthPrincipal;
 import com.convo.backend.signalling.dto.MakeMeetingEntryRequest;
 import com.convo.backend.signalling.service.MeetingLifecycleService;
+import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
@@ -27,7 +28,7 @@ public class MeetingEntryController {
     @PostMapping("/meeting-entry")
     public ResponseEntity<Map<String, String>> makeMeetingEntry(
             @AuthenticationPrincipal AuthPrincipal principal,
-            @RequestBody MakeMeetingEntryRequest request) {
+            @Valid @RequestBody MakeMeetingEntryRequest request) {
         if (principal == null) {
             throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Unauthorized");
         }

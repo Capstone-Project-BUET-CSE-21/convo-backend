@@ -15,8 +15,13 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
 
+import java.nio.charset.StandardCharsets;
+
 @Service
 public class AuthService {
+
+    // BCrypt hashes at most 72 bytes of a password and refuses longer input.
+    private static final int MAX_PASSWORD_BYTES = 72;
 
     private final UserRepository userRepository;
     private final PasswordEncoder passwordEncoder;
@@ -33,6 +38,10 @@ public class AuthService {
         if (!request.password().equals(request.confirmPassword())) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Password and confirm password must match");
         }
+        if (request.password().getBytes(StandardCharsets.UTF_8).length > MAX_PASSWORD_BYTES) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                    "Password is too long (at most 72 bytes; accented and non-Latin characters take more than one)");
+        }
 
         String normalizedEmail = request.email().trim().toLowerCase();
 
@@ -46,16 +55,16 @@ public class AuthService {
         user.setPasswordHash(passwordEncoder.encode(request.password()));
 
         try {
-            User savedUser = userRepository.save(user);
+            // Flushed here, not at commit: a concurrent signup with the same
+            // email passes the check above too, and only the unique constraint
+            // stops it. Flushing makes that violation surface inside this try.
+            User savedUser = userRepository.saveAndFlush(user);
             String token = jwtService.generateToken(savedUser);
 
             return new AuthResponse(token, "Bearer", toProfile(savedUser));
         } catch (DataIntegrityViolationException ex) {
-            // Handle uniqueness races where another request inserts the same email concurrently.
-            if (userRepository.existsByEmailIgnoreCase(normalizedEmail)) {
-                throw new ResponseStatusException(HttpStatus.CONFLICT, "Email already registered");
-            }
-            throw new ResponseStatusException(HttpStatus.CONFLICT, "User already exists");
+            // email is the users table's only unique column.
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Email already registered");
         }
     }
 
