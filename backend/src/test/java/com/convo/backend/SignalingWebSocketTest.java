@@ -4,10 +4,15 @@ import com.convo.backend.auth.dto.AuthResponse;
 import com.convo.backend.auth.dto.SignupRequest;
 import com.convo.backend.auth.service.AuthService;
 import com.convo.backend.signalling.service.MeetingLifecycleService;
+import jakarta.websocket.ContainerProvider;
+import jakarta.websocket.WebSocketContainer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.TextMessage;
@@ -31,9 +36,13 @@ import static org.junit.jupiter.api.Assertions.*;
 // /ws handshake auth and the signalling protocol exactly as browsers use it
 // (see convo-frontend's useMeetingRoomSession.js).
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@ExtendWith(OutputCaptureExtension.class)
 class SignalingWebSocketTest {
 
     private static final long TIMEOUT_S = 5;
+    // Client-side receive buffer, big enough for the large-message test (the
+    // client container defaults to 8 KiB, like the server's did).
+    private static final int CLIENT_BUFFER_BYTES = 128 * 1024;
 
     @LocalServerPort
     private int port;
@@ -85,7 +94,9 @@ class SignalingWebSocketTest {
 
     private Client connect(String query) throws Exception {
         Client client = new Client();
-        client.session = new StandardWebSocketClient()
+        WebSocketContainer container = ContainerProvider.getWebSocketContainer();
+        container.setDefaultMaxTextMessageBufferSize(CLIENT_BUFFER_BYTES);
+        client.session = new StandardWebSocketClient(container)
                 .execute(client, "ws://localhost:" + port + "/ws" + query)
                 .get(TIMEOUT_S, TimeUnit.SECONDS);
         opened.add(client.session);
@@ -364,5 +375,52 @@ class SignalingWebSocketTest {
         while ((leaked = c.messages.poll(500, TimeUnit.MILLISECONDS)) != null) {
             assertFalse(leaked.contains("psst"), "DM leaked to a third participant: " + leaked);
         }
+    }
+
+    // ---- malformed and large messages ---------------------------------------
+
+    /** Alice starts a room and Bob joins it; returns their clients. */
+    private Client[] aliceAndBobInRoom(AuthResponse alice, AuthResponse bob, String room) throws Exception {
+        enter(alice, "start", room);
+        enter(bob, "join", room);
+        Client a = connectAs(alice);
+        Client b = connectAs(bob);
+        send(a, "{\"type\":\"start\",\"roomId\":\"" + room + "\"}");
+        next(a, "room-created");
+        send(b, "{\"type\":\"join\",\"roomId\":\"" + room + "\"}");
+        next(b, "existing-peers");
+        return new Client[] {a, b};
+    }
+
+    @Test
+    void malformedMessages_AreIgnored_SocketStaysUsable_AndTokenIsNeverLogged(CapturedOutput output) throws Exception {
+        String room = room();
+        AuthResponse alice = newUser();
+        Client[] clients = aliceAndBobInRoom(alice, newUser(), room);
+        Client a = clients[0];
+        Client b = clients[1];
+
+        send(a, "this is not json");
+        send(a, "{\"roomId\":\"" + room + "\"}");                                   // no type
+        send(a, "{\"type\":\"offer\",\"payload\":{}}");                              // no roomId
+        send(a, "{\"type\":\"chat\",\"to\":\"__everyone__\",\"text\":\"x\"}");      // no roomId
+
+        // Still connected and still relaying.
+        send(a, "{\"type\":\"chat\",\"roomId\":\"" + room + "\",\"to\":\"__everyone__\",\"text\":\"still here\"}");
+        assertEquals("still here", next(b, "chat").path("text").asString());
+        assertFalse(a.closed.isDone(), "a malformed message must not close the sender's socket");
+        assertFalse(output.getAll().contains(alice.token()), "the token in the socket URL must never reach the logs");
+    }
+
+    @Test
+    void messagesLargerThan8KiB_AreDelivered() throws Exception {
+        String room = room();
+        Client[] clients = aliceAndBobInRoom(newUser(), newUser(), room);
+        String longText = "x".repeat(20_000);
+
+        send(clients[0], "{\"type\":\"chat\",\"roomId\":\"" + room + "\",\"to\":\"__everyone__\",\"text\":\"" + longText + "\"}");
+
+        assertEquals(longText, next(clients[1], "chat").path("text").asString());
+        assertFalse(clients[0].closed.isDone(), "a large message must not close the sender's socket");
     }
 }

@@ -7,6 +7,7 @@ import com.convo.backend.signalling.dto.SignalingMessageRequest;
 import com.convo.backend.signalling.service.MeetingLifecycleService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import tools.jackson.core.JacksonException;
 import tools.jackson.databind.ObjectMapper;
 import org.springframework.stereotype.Component;
 import org.springframework.web.socket.CloseStatus;
@@ -22,6 +23,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.Optional;
 import java.util.UUID;
+import java.io.IOException;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 
@@ -32,6 +34,10 @@ public class SignalingHandler extends TextWebSocketHandler {
 
     private static final int SEND_TIME_LIMIT_MS = 10_000;
     private static final int SEND_BUFFER_SIZE_BYTES = 1024 * 1024;
+    // Largest message a client may send. The servlet container's default is
+    // 8 KiB, and a larger message closes the socket (1009); a browser's SDP
+    // offer can come close to that, and a long chat message exceeds it.
+    private static final int MAX_TEXT_MESSAGE_BYTES = 64 * 1024;
 
     // Map roomId -> set of sessions in that room
     private final Map<String, Set<WebSocketSession>> rooms = new ConcurrentHashMap<>();
@@ -128,6 +134,8 @@ public class SignalingHandler extends TextWebSocketHandler {
 
     @Override
     public void afterConnectionEstablished(WebSocketSession session) throws Exception {
+        session.setTextMessageSizeLimit(MAX_TEXT_MESSAGE_BYTES);
+
         String token = extractTokenFromQuery(session);
         if (token == null || token.isBlank()) {
             session.close(CloseStatus.POLICY_VIOLATION.withReason("Missing token"));
@@ -154,9 +162,35 @@ public class SignalingHandler extends TextWebSocketHandler {
 
     @Override
     public void handleTextMessage(WebSocketSession session, TextMessage message) throws Exception {
-        String payload = message.getPayload();
-        SignalingMessageRequest data = objectMapper.readValue(payload, SignalingMessageRequest.class);
+        // Nothing may escape this method. Spring would close the socket and
+        // log the session at ERROR, and the session's URI carries the client's
+        // token (?token=...). So a malformed message is ignored, and anything
+        // unexpected is logged by session id before closing the socket.
+        SignalingMessageRequest data;
+        try {
+            data = objectMapper.readValue(message.getPayload(), SignalingMessageRequest.class);
+        } catch (JacksonException e) {
+            log.warn("Ignoring malformed signalling message from session {}", session.getId());
+            return;
+        }
+        if (data == null || data.type() == null || data.roomId() == null) {
+            log.warn("Ignoring signalling message without a type or roomId from session {}", session.getId());
+            return;
+        }
 
+        try {
+            dispatch(session, data);
+        } catch (Exception e) {
+            log.error("Failed to handle '{}' from session {}", data.type(), session.getId(), e);
+            try {
+                session.close(CloseStatus.SERVER_ERROR);
+            } catch (IOException closeError) {
+                log.debug("Closing session {} failed", session.getId(), closeError);
+            }
+        }
+    }
+
+    private void dispatch(WebSocketSession session, SignalingMessageRequest data) throws Exception {
         String type = data.type();
         String roomId = data.roomId();
 
@@ -399,17 +433,20 @@ public class SignalingHandler extends TextWebSocketHandler {
         String roomId = sessionToRoom.get(session);
         UUID userId = sessionToUserId.get(session);
 
-        removePeerFromRoom(session, roomId);
+        try {
+            removePeerFromRoom(session, roomId);
 
-        if (roomId != null && userId != null) {
-            meetingLifecycleService.handleMeetingLeave(roomId, userId);
+            if (roomId != null && userId != null) {
+                meetingLifecycleService.handleMeetingLeave(roomId, userId);
+            }
+        } finally {
+            // Always, even if recording the leave failed (e.g. the database was
+            // unreachable) — otherwise every closed session leaks its entries.
+            sessionToRoom.remove(session);
+            sessionToUserId.remove(session);
+            sessionToDisplayName.remove(session);
+            outboundSessions.remove(session);
         }
-
-        // Clean up mappings
-        sessionToRoom.remove(session);
-        sessionToUserId.remove(session);
-        sessionToDisplayName.remove(session);
-        outboundSessions.remove(session);
 
         log.info("Session {} fully disconnected", session.getId());
     }
